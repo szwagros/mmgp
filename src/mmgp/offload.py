@@ -2557,6 +2557,7 @@ class offload:
         self.loaded_blocks = {}
         self.prev_blocks_names = {}
         self.next_blocks_names = {}
+        self.prefetched_entries = {}
         self.preloaded_blocks_per_model = {}
         self.default_stream = torch.cuda.default_stream(torch.device("cuda")) # torch.cuda.current_stream()
         self.transfer_stream = torch.cuda.Stream()
@@ -2745,8 +2746,9 @@ class offload:
                 
 
         if self.async_transfers and blocks_name != None:
-            prev = self.prev_blocks_names[entry_name]
-            first = prev == None or prev != loaded_block
+            # a block is adopted without a new copy only if its prefetch was issued
+            # earlier and is still resident (robust to other blocks executing in between)
+            first = self.prefetched_entries.pop(entry_name, None) is None
             next_blocks_entry = self.next_blocks_names[entry_name] if entry_name in self.next_blocks_names else None
             if first:
                 if self.verboseLevel >=2:
@@ -2758,10 +2760,12 @@ class offload:
 
             torch.cuda.synchronize()
 
-            if next_blocks_entry != None:
+            if next_blocks_entry != None and next_blocks_entry != entry_name and next_blocks_entry not in self.prefetched_entries:
                 if self.verboseLevel >=2:
                     print(f"Prefetching model {next_blocks_entry} ({model_name}) in GPU")
                 cpu_to_gpu(self.transfer_stream, self.blocks_of_modules[next_blocks_entry]) #, self.default_stream
+                pos = next_blocks_entry.rfind("/")
+                self.prefetched_entries[next_blocks_entry] = (next_blocks_entry[:pos], next_blocks_entry[pos+1:])
 
         else:
             if self.verboseLevel >=2:
@@ -2782,6 +2786,7 @@ class offload:
 
 
         blocks_name = model_id if blocks_name is None else model_id + "/" + blocks_name
+        self.prefetched_entries.pop(blocks_name, None)
         if self.verboseLevel >=2:
             model = self.models[model_id]
             model_name = model._get_name()
@@ -2840,8 +2845,11 @@ class offload:
                     pos = next_blocks_entry.rfind("/")
                     torch.cuda.synchronize()
                     self.gpu_unload_blocks(model_id, next_blocks_entry[pos+1:])      
-                self.loaded_blocks[model_id] = None  
- 
+                self.loaded_blocks[model_id] = None
+
+        for entry_name, (p_model_id, p_blocks_name) in list(self.prefetched_entries.items()):
+            self.gpu_unload_blocks(p_model_id, p_blocks_name)
+
         self.active_models = []
         self.active_models_ids = []
         torch.cuda.empty_cache()
@@ -3406,6 +3414,7 @@ def {fname}(module, *args, **kwargs):
             current_budget -=  2 * max_floor_size
             current_budget = max(0, current_budget)
 
+        chains = []
         for floors, max_floor_size, tower_size in towers:
             tower_budget = tower_size / total_size * current_budget
             preload_blocks_count = int( tower_budget / max_floor_size)
@@ -3436,19 +3445,27 @@ def {fname}(module, *args, **kwargs):
                     preloaded_blocks[name[ len(model_id) + 1 : ] ] = size
                     cursor += 1 + space_between
 
-            if prev_non_preloaded != None and len(towers) == 1 : 
-                self.next_blocks_names[prev_non_preloaded] = first_non_preloaded
-                self.prev_blocks_names[first_non_preloaded] = prev_non_preloaded
+            if prev_non_preloaded != None:
+                chains.append( (first_non_preloaded, prev_non_preloaded) )
+
+        # link the per-tower chains into one circular shuttle in module (= execution)
+        # order: the tail of tower i prefetches the head of tower i+1 and the last tail
+        # wraps to the first head, so the next step's first blocks load during tail compute
+        for no, (chain_head, chain_tail) in enumerate(chains):
+            next_head = chains[(no + 1) % len(chains)][0]
+            if next_head == chain_tail:
+                self.next_blocks_names[chain_tail] = None
             else:
-                self.next_blocks_names[prev_non_preloaded] = None
+                self.next_blocks_names[chain_tail] = next_head
+                self.prev_blocks_names[next_head] = chain_tail
 
         self.preloaded_blocks_per_model[model_id] = preloaded_blocks
 
         if self.verboseLevel >=1:
             if preload_total == 0:
-                print(f"Async loading plan for model '{model_id}' : base size of {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(towers) == 1 else "") + " shuttle")
+                print(f"Async loading plan for model '{model_id}' : base size of {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(chains) > 0 else "") + " shuttle")
             else:
-                print(f"Async loading plan for model '{model_id}' : {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded (base size of {base_size/ONE_MB:0.2f} MB + {preload_total/total_size*100:0.1f}% of recurrent layers data) with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(towers) == 1 else "") + " shuttle")
+                print(f"Async loading plan for model '{model_id}' : {(preload_total+base_size)/ONE_MB:0.2f} MB will be preloaded (base size of {base_size/ONE_MB:0.2f} MB + {preload_total/total_size*100:0.1f}% of recurrent layers data) with a {max_blocks_fetch/ONE_MB:0.2f} MB async" + (" circular" if len(chains) > 0 else "") + " shuttle")
 
     def release(self):
         global last_offload_obj, total_pinned_bytes
