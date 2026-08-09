@@ -1,0 +1,26 @@
+# Fork-local ignores. Upstream (deepbeepmeep/mmgp) ships no .gitignore, so this
+# file is a divergence — kept deliberately small, since this fork gets rebased
+# onto each upstream release and every extra line is a chance to conflict.
+
+# Editors
+.idea/
+.vscode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Build output (wheels land here: python -m build --wheel)
+dist/
+build/
+*.whl
+
+# uv lockfile — this is a library, not an application; pinning a resolved
+# environment here would fight whatever consumes it.
+uv.lock
+
+# NOT ignored on purpose: src/mmgp.egg-info/
+# Upstream TRACKS it, so ignoring would neither untrack it nor stop it showing
+# as modified after a local build — it would only hide that drift. Leaving it
+# visible is the honest option, and `git rm --cached` would widen the fork diff
+# for no benefit.
